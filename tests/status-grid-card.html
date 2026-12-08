@@ -1,0 +1,142 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Status Grid Card regression tests</title>
+<style>
+  body { margin: 0; }
+  #fixture { width: 240px; }
+  ha-card { display: block; }
+</style>
+<script src="../status-grid-card.js"></script>
+<div id="fixture"></div>
+<pre id="result">Running…</pre>
+<script>
+  const fixture = document.querySelector("#fixture");
+  const result = document.querySelector("#result");
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  function setSelector(editor, selector, value) {
+    editor.querySelector(selector).dispatchEvent(new CustomEvent("value-changed", { detail: { value } }));
+  }
+
+  async function test() {
+    const requests = [];
+    const connection = {
+      subscribeMessage(callback, message) {
+        return new Promise((resolve, reject) => requests.push({ callback, message, resolve, reject }));
+      },
+    };
+    let formatted = 0;
+    const hass = {
+      connection,
+      states: {
+        "sensor.signal": { state: "-60", attributes: { unit_of_measurement: "dBm" } },
+        "sensor.cpu": { state: "1", attributes: { unit_of_measurement: "%" } },
+        "sensor.secondary": { state: "20.5", attributes: { unit_of_measurement: "W" } },
+      },
+      formatEntityState(state) {
+        formatted++;
+        return state.state + state.attributes.unit_of_measurement;
+      },
+      formatEntityStateToParts(state) {
+        return [{ type: "value", value: state.state.replace(".", ",") }, { type: "unit", value: "W" }];
+      },
+      formatEntityName() { return "Secondary power"; },
+    };
+    const config = {
+      title: "{{ title }}",
+      tile_count: 8,
+      tile_columns: 1,
+      colors: { good: "not a CSS color", bad: "var(--test-bad)" },
+      tiles: [
+        { profile: "dbm", entity: "sensor.signal", bar_min: "", warn_threshold: "", bad_threshold: "" },
+        { profile: "cpu", entity: "sensor.cpu", warn_threshold: "", bad_threshold: "", bar_max: "" },
+        { profile: "time" },
+        { key: "ram" },
+        {},
+        { profile: "dbm", entity: "sensor.signal", sub_entity: "sensor.secondary", sub_unit: " watts" },
+      ],
+    };
+    const card = document.createElement("status-grid-card");
+    card.setConfig(config);
+    card.hass = hass;
+    assert(requests.length === 0, "Detached cards must never subscribe");
+    fixture.append(card);
+    assert(requests.length === 1 && requests[0].message.type === "render_template", "Use HA template subscription");
+
+    const tiles = [...card.querySelectorAll(".tile")];
+    const primary = tiles[0].querySelector(".tile__primary");
+    const sub = tiles[5].querySelector(".tile__sub");
+    assert(tiles[0].querySelector("ha-icon").getAttribute("icon") === "mdi:wifi", "Explicit profile must choose its icon");
+    assert(tiles[0].querySelector(".tile__value").textContent === "-60dBm", "Native formatter and profile unit");
+    assert(tiles[0].style.getPropertyValue("--bar-width") === "80%", "Blank dBm minimum uses profile range");
+    assert(tiles[5].style.getPropertyValue("--bar-width") === "80%", "Later tiles must use their own profile range");
+    assert(tiles[0].style.getPropertyValue("--tile-color") === "#34c759", "Blank dBm thresholds and invalid color use defaults");
+    assert(tiles[1].style.getPropertyValue("--tile-color") === "#34c759", "Clearing percentage thresholds must use defaults");
+    assert(tiles[1].style.getPropertyValue("--bar-width") === "2%", "Clearing maximum must use default range");
+    assert(tiles[2].querySelector(".tile__bar-track").hidden, "Time profile must hide its bar");
+    assert(tiles[3].querySelector("ha-icon").getAttribute("icon") === "mdi:memory", "Legacy key must infer the profile");
+    assert(sub.textContent === "20,5 watts", "Unit overrides retain the native localized value");
+    assert(sub.getAttribute("aria-label") === "Secondary power: 20,5 watts", "More Info uses the native entity name");
+
+    const cardSurface = card.querySelector("ha-card");
+    assert(card.getGridOptions().rows === "auto", "Sections height must default to auto");
+    assert(cardSurface.getBoundingClientRect().bottom >= tiles.at(-1).getBoundingClientRect().bottom, "All stacked tiles fit at natural height");
+    fixture.style.height = "248px";
+    assert(cardSurface.scrollHeight > cardSurface.clientHeight && getComputedStyle(cardSurface).overflowY === "auto", "A short fixed-height card can scroll");
+    fixture.style.height = "";
+    card.setConfig({ ...config, tile_columns: "auto" });
+    assert(cardSurface.scrollWidth === cardSurface.clientWidth, "Auto layout must fit a narrow card");
+
+    primary.focus();
+    const priorCalls = formatted;
+    card.hass = { ...hass, states: { ...hass.states, "sensor.unrelated": { state: "5" } } };
+    assert(document.activeElement === primary, "Unrelated state update must preserve focus");
+    assert(formatted === priorCalls, "Unrelated updates must skip native formatting");
+    card.hass = { ...hass, states: { ...hass.states, "sensor.signal": { ...hass.states["sensor.signal"], state: "-80" } } };
+    assert(primary === card.querySelector(".tile__primary") && document.activeElement === primary, "Metric updates must preserve the tile and focus");
+    assert(tiles[0].style.getPropertyValue("--tile-color") === "var(--test-bad)", "HA theme variable works as the critical color");
+
+    const dialogs = [];
+    card.addEventListener("hass-more-info", (event) => dialogs.push(event.detail.entityId));
+    sub.click();
+    primary.click();
+    assert(dialogs.join() === "sensor.secondary,sensor.signal", "Each native button must trigger exactly one HA dialog");
+
+    requests[0].callback({ result: "Live title" });
+    card.setConfig({ ...config, hide_borders: true });
+    assert(requests.length === 1 && card.querySelector(".title").textContent === "Live title", "Other settings preserve the title subscription");
+    card.setConfig({ ...config, title: "New title" });
+    requests[0].reject(new Error("Obsolete template"));
+    await tick();
+    assert(card.querySelector(".title").textContent === "New title", "An obsolete rejection cannot overwrite the current title");
+    card.setConfig(config);
+    card.remove();
+    let unsubscribed = 0;
+    requests[1].resolve(() => unsubscribed++);
+    await tick();
+    assert(unsubscribed === 1, "Disconnect cleans up a subscription that resolves late");
+
+    const editor = document.createElement("status-grid-card-editor");
+    let saved;
+    editor.addEventListener("config-changed", (event) => { saved = event.detail.config; });
+    editor.setConfig(config);
+    setSelector(editor, "#tile_count", "2");
+    assert(saved.tiles[5].sub_entity === "sensor.secondary", "Hidden settings must survive a count reduction");
+    editor.setConfig(saved);
+    setSelector(editor, "#tile_count", "8");
+    assert(saved.tiles[5].sub_entity === "sensor.secondary", "Restoring the count must restore configured tiles");
+    const min = editor.querySelector('[data-index="0"][data-field="bar_min"]');
+    assert(min.selector.number && min.value === undefined, "Allow a blank bound in the HA number selector");
+    setSelector(editor, '[data-index="0"][data-field="bar_min"]', 0);
+    assert(saved.tiles[0].bar_min === 0, "An explicit zero must survive the HA number selector");
+  }
+
+  test().then(
+    () => { result.textContent = "PASS"; },
+    (error) => { result.textContent = `FAIL: ${error.stack || error}`; throw error; },
+  );
+</script>

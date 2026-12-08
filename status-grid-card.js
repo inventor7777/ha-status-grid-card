@@ -16,7 +16,6 @@ const DEFAULT_TITLE_WEIGHT = "400";
 const VALID_TITLE_WEIGHTS = ["300", "400", "500", "600", "700", "800", "900"];
 const DEFAULT_TILE_COUNT = 4;
 const VALID_TILE_COUNTS = [2, 4, 6, 8];
-const DEFAULT_SECTION_ROWS = 4;
 const SMALL_SCREEN_STACK_BREAKPOINT = 480;
 const INVALID_STATE_VALUES = ["unknown", "unavailable", "None", null, undefined];
 const DEFAULT_PROFILE = "custom";
@@ -52,6 +51,13 @@ const DEFAULT_STATUS_COLORS = {
   good: "#34c759",
   warn: "#ff9f0a",
   bad: "#ff4d4d",
+};
+
+const TILE_NUMBER_FIELDS = {
+  bar_min: "Bar min",
+  bar_max: "Bar max",
+  warn_threshold: "Warning threshold",
+  bad_threshold: "Critical threshold",
 };
 
 const EDITOR_FIELD_VISIBILITY = {
@@ -107,14 +113,53 @@ function getDefaultTile(index) {
   };
 }
 
+function normalizeProfile(value) {
+  const profile = String(value ?? "").trim().toLowerCase();
+  return Object.hasOwn(TILE_PROFILES, profile) ? profile : DEFAULT_PROFILE;
+}
+
+function normalizeTile(tile, index) {
+  const fallback = getDefaultTile(index);
+  const legacyProfiles = { cpu: "cpu", ram: "memory", disk: "disk", temp: "temperature" };
+  const legacyProfile = Object.hasOwn(legacyProfiles, tile?.key) ? legacyProfiles[tile.key] : undefined;
+  const profile = normalizeProfile(tile?.profile || legacyProfile || fallback.profile);
+  const defaults = TILE_PROFILES[profile];
+
+  return {
+    key: fallback.key,
+    entity: "",
+    sub_entity: "",
+    sub_unit: "",
+    name: tile ? defaults.name : fallback.name,
+    icon: defaults.icon,
+    unit: defaults.unit,
+    bar_min: defaults.bar_min ?? "",
+    bar_max: defaults.bar_max ?? "",
+    ...getProfileThresholdDefaults(profile),
+    ...tile,
+    profile,
+    invert_thresholds: Boolean(tile?.invert_thresholds),
+    hide_bar: Boolean(tile?.hide_bar),
+  };
+}
+
+function buildTiles(tiles, count) {
+  return Array.from({ length: count }, (_, index) => normalizeTile(tiles?.[index], index));
+}
+
+function optionalNumber(value) {
+  if (typeof value === "string" && value.trim()) value = Number(value);
+  return Number.isFinite(value) ? value : undefined;
+}
+
+function setText(element, text) {
+  if (element.textContent !== text) element.textContent = text;
+}
+
 class StatusGridCard extends HTMLElement {
   constructor() {
     super();
-    this._renderedTitle = undefined;
-    this._titleUnsubscribe = undefined;
-    this._titleRequestId = 0;
-    this._resizeObserver = undefined;
-    this._layoutFrame = undefined;
+    this._tiles = [];
   }
 
   static getConfigElement() {
@@ -142,7 +187,7 @@ class StatusGridCard extends HTMLElement {
     this._config = {
       ...(config || {}),
       type: "custom:status-grid-card",
-      title: config?.title ?? "",
+      title: String(config?.title ?? ""),
       title_size: this._normalizeTitleSize(config?.title_size),
       title_weight: this._normalizeTitleWeight(config?.title_weight),
       tile_count: tileCount,
@@ -151,49 +196,42 @@ class StatusGridCard extends HTMLElement {
       stack_on_small_screens: Boolean(config?.stack_on_small_screens),
       hide_borders: Boolean(config?.hide_borders),
       colors: this._normalizeColors(config?.colors),
-      tiles: this._buildTiles(config?.tiles, tileCount),
+      tiles: buildTiles(config?.tiles, tileCount),
     };
+    this.render();
     this._updateTitleTemplate();
   }
 
   set hass(hass) {
-    const previousConnection = this._hass?.connection;
+    const previous = this._hass;
     this._hass = hass;
-    if (previousConnection !== hass?.connection) {
-      this._updateTitleTemplate();
-    }
-    this.render();
+    if (!this.isConnected || !this._config) return;
+    if (previous?.connection !== hass?.connection) this._updateTitleTemplate();
+    this._syncTiles(previous);
   }
 
   connectedCallback() {
     this.render();
-    this._ensureResizeObserver();
     this._updateTitleTemplate();
   }
 
   disconnectedCallback() {
     this._clearTitleTemplate();
-    this._resizeObserver?.disconnect();
-    this._resizeObserver = undefined;
-    if (this._layoutFrame) {
-      cancelAnimationFrame(this._layoutFrame);
-      this._layoutFrame = undefined;
-    }
   }
 
   getCardSize() {
-    return 1;
+    if (!this._config) return 1;
+    const { tile_columns: columns, tile_count: count, title, stack_on_small_screens: stack } = this._config;
+    const stacked = stack && window.matchMedia(`(max-width: ${SMALL_SCREEN_STACK_BREAKPOINT}px)`).matches;
+    const rows = Math.ceil(count / (stacked || columns === AUTO_TILE_COLUMNS ? 1 : columns));
+    return Math.ceil((rows * 76 + (title ? 22 : 10)) / 50);
   }
 
   getGridOptions() {
-    const gridColumns = this._normalizeTileColumns(this._config?.tile_columns);
-    const columns = gridColumns === 1 ? 3 : gridColumns === 4 ? 12 : 6;
-
+    const columns = this._config?.tile_columns;
     return {
-      rows: DEFAULT_SECTION_ROWS,
-      min_rows: 2,
-      max_rows: 12,
-      columns,
+      rows: "auto",
+      columns: columns === 1 ? 3 : columns === 4 ? 12 : 6,
       min_columns: 3,
       max_columns: 12,
     };
@@ -229,208 +267,34 @@ class StatusGridCard extends HTMLElement {
     return DEFAULT_TILE_CONTRAST;
   }
 
-  _ensureResizeObserver() {
-    if (this._resizeObserver) return;
-
-    this._resizeObserver = new ResizeObserver(() => {
-      this._scheduleDynamicLayout();
-    });
-    this._resizeObserver.observe(this);
-  }
-
-  _scheduleDynamicLayout() {
-    if (this._layoutFrame) return;
-
-    this._layoutFrame = requestAnimationFrame(() => {
-      this._layoutFrame = undefined;
-      this._syncDynamicLayout();
-    });
-  }
-
-  _isSectionsViewContext() {
-    return Boolean(this.closest("hui-section"));
-  }
-
-  _getRenderedColumnCount(grid) {
-    const computed = getComputedStyle(grid);
-    const template = computed.gridTemplateColumns.trim();
-    if (!template || template === "none") return 1;
-
-    const columns = template
-      .split(/\s+/)
-      .filter((segment) => segment && !segment.startsWith("["));
-
-    return Math.max(1, columns.length);
-  }
-
-  _getTileRowCount(grid, tileCount) {
-    const columns = this._getRenderedColumnCount(grid);
-    return {
-      columns,
-      rows: Math.max(1, Math.ceil(tileCount / columns)),
-    };
-  }
-
-  _getNaturalGridHeight(grid) {
-    const tileElements = Array.from(grid.querySelectorAll(".tile"));
-    return tileElements.reduce((maxBottom, tileEl) => {
-      const bottom = tileEl.offsetTop + tileEl.offsetHeight;
-      return Math.max(maxBottom, bottom);
-    }, 0);
-  }
-
-  _getAvailableGridHeight(card, wrap) {
-    const wrapStyle = getComputedStyle(wrap);
-    const wrapGap = parseFloat(wrapStyle.rowGap || wrapStyle.gap || "0") || 0;
-    const paddingTop = parseFloat(wrapStyle.paddingTop || "0") || 0;
-    const paddingBottom = parseFloat(wrapStyle.paddingBottom || "0") || 0;
-    const titleEl = wrap.querySelector(".title");
-    const titleHeight = titleEl ? titleEl.getBoundingClientRect().height : 0;
-    const titleGap = titleEl ? wrapGap : 0;
-
-    return card.clientHeight - paddingTop - paddingBottom - titleHeight - titleGap;
-  }
-
-  _applyCenteredGridLayout(grid) {
-    grid.style.gridTemplateRows = "";
-    grid.style.alignContent = "center";
-  }
-
-  _applyStretchedGridLayout(grid, rows, rowHeight) {
-    grid.style.gridTemplateRows = `repeat(${rows}, minmax(0, ${rowHeight}px))`;
-    grid.style.alignContent = "stretch";
-  }
-
-  _syncDynamicLayout() {
-    const card = this.querySelector("ha-card");
-    const wrap = this.querySelector(".wrap");
-    const grid = this.querySelector(".grid");
-
-    if (!card || !wrap || !grid) return;
-
-    this._applyCenteredGridLayout(grid);
-
-    if (!this._isSectionsViewContext()) {
-      return;
-    }
-
-    const tileCount = this._normalizeTileCount(this._config?.tile_count);
-    if (!tileCount) return;
-
-    const { rows } = this._getTileRowCount(grid, tileCount);
-    const naturalGridHeight = this._getNaturalGridHeight(grid);
-    const availableGridHeight = this._getAvailableGridHeight(card, wrap);
-    const gridGap = parseFloat(getComputedStyle(grid).rowGap || "0") || 0;
-
-    if (!availableGridHeight || !naturalGridHeight) return;
-
-    if (availableGridHeight <= naturalGridHeight + 2) {
-      return;
-    }
-
-    const rowHeight = (availableGridHeight - (gridGap * (rows - 1))) / rows;
-    if (!Number.isFinite(rowHeight) || rowHeight <= 0) return;
-
-    this._applyStretchedGridLayout(grid, rows, rowHeight);
-  }
-
   _normalizeColors(colors) {
-    return {
-      good: colors?.good || DEFAULT_STATUS_COLORS.good,
-      warn: colors?.warn || DEFAULT_STATUS_COLORS.warn,
-      bad: colors?.bad || DEFAULT_STATUS_COLORS.bad,
-    };
-  }
-
-  _normalizeProfile(value) {
-    const profile = String(value || "").trim().toLowerCase();
-    return TILE_PROFILES[profile] ? profile : DEFAULT_PROFILE;
-  }
-
-  _getLegacyProfile(tile) {
-    switch (tile?.key) {
-      case "cpu":
-        return "cpu";
-      case "ram":
-        return "memory";
-      case "disk":
-        return "disk";
-      case "temp":
-        return "temperature";
-      default:
-        return DEFAULT_PROFILE;
-    }
-  }
-
-  _normalizeTile(tile, fallbackTile = {}) {
-    const explicitTile = tile || {};
-    const mergedTile = {
-      ...fallbackTile,
-      ...explicitTile,
-    };
-    const profile = this._normalizeProfile(mergedTile.profile || this._getLegacyProfile(mergedTile));
-    const defaults = TILE_PROFILES[profile] || TILE_PROFILES[DEFAULT_PROFILE];
-    const thresholdDefaults = getProfileThresholdDefaults(profile);
-
-    return {
-      ...mergedTile,
-      profile,
-      name: Object.hasOwn(explicitTile, "name") ? (explicitTile.name ?? "") : (defaults.name || ""),
-      icon: Object.hasOwn(explicitTile, "icon") ? (explicitTile.icon ?? "") : (defaults.icon || ""),
-      unit: Object.hasOwn(explicitTile, "unit") ? explicitTile.unit : (defaults.unit ?? ""),
-      bar_min: Object.hasOwn(explicitTile, "bar_min") ? explicitTile.bar_min : (defaults.bar_min ?? ""),
-      bar_max: Object.hasOwn(explicitTile, "bar_max") ? explicitTile.bar_max : (defaults.bar_max ?? ""),
-      warn_threshold: Object.hasOwn(explicitTile, "warn_threshold") ? explicitTile.warn_threshold : thresholdDefaults.warn_threshold,
-      bad_threshold: Object.hasOwn(explicitTile, "bad_threshold") ? explicitTile.bad_threshold : thresholdDefaults.bad_threshold,
-      invert_thresholds: Boolean(mergedTile.invert_thresholds),
-      hide_bar: Boolean(mergedTile.hide_bar),
-    };
-  }
-
-  _buildTiles(tiles, tileCount) {
-    return Array.from({ length: tileCount }, (_, index) => this._normalizeTile({
-      ...getDefaultTile(index),
-      ...(tiles?.[index] || {}),
-    }, getDefaultTile(index)));
-  }
-
-  _getProfileConfig(tile) {
-    const profile = this._normalizeProfile(tile?.profile || this._getLegacyProfile(tile));
-    return TILE_PROFILES[profile] || TILE_PROFILES[DEFAULT_PROFILE];
+    return Object.fromEntries(Object.entries(DEFAULT_STATUS_COLORS).map(([key, fallback]) => {
+      const value = colors?.[key];
+      return [key, typeof value === "string" && CSS.supports("color", value) ? value : fallback];
+    }));
   }
 
   _getBarRange(tile) {
-    const profile = this._getProfileConfig(tile);
-    const rawMin = tile?.bar_min ?? profile.bar_min ?? 0;
-    const rawValue = tile?.bar_max ?? profile.bar_max;
-    const min = Number(rawMin);
-    const max = Number(rawValue);
-
-    if (!Number.isFinite(max)) {
-      return null;
-    }
-
-    if (!Number.isFinite(min)) {
-      return max > 0 ? { min: 0, max } : null;
-    }
-
+    const profile = TILE_PROFILES[tile.profile];
+    const min = optionalNumber(tile.bar_min) ?? profile.bar_min ?? 0;
+    const max = optionalNumber(tile.bar_max) ?? profile.bar_max;
     return max > min ? { min, max } : null;
   }
 
   _getThresholds(tile) {
-    const profile = this._getProfileConfig(tile);
+    const profile = TILE_PROFILES[tile.profile];
     const range = this._getBarRange(tile);
     const thresholds = profile.thresholds;
     const thresholdsPct = profile.thresholds_pct;
-    const warnOverride = Number(tile?.warn_threshold);
-    const badOverride = Number(tile?.bad_threshold);
+    const warnOverride = optionalNumber(tile.warn_threshold);
+    const badOverride = optionalNumber(tile.bad_threshold);
     const allowThresholdInversion = Boolean(profile?.supports_threshold_inversion);
 
     if (thresholds) {
       const isProfileLowDirection = thresholds.direction === "low";
       const isInverted = allowThresholdInversion && Boolean(tile?.invert_thresholds);
-      const warn = Number.isFinite(warnOverride) ? warnOverride : thresholds.warn;
-      const bad = Number.isFinite(badOverride) ? badOverride : thresholds.bad;
+      const warn = warnOverride ?? thresholds.warn;
+      const bad = badOverride ?? thresholds.bad;
       return {
         warn: isInverted ? bad : warn,
         bad: isInverted ? warn : bad,
@@ -450,8 +314,8 @@ class StatusGridCard extends HTMLElement {
     const effectiveDirection = isInverted
       ? (isProfileLowDirection ? undefined : "low")
       : thresholdsPct.direction;
-    const warnPct = Number.isFinite(warnOverride) ? warnOverride : thresholdsPct.warn;
-    const badPct = Number.isFinite(badOverride) ? badOverride : thresholdsPct.bad;
+    const warnPct = warnOverride ?? thresholdsPct.warn;
+    const badPct = badOverride ?? thresholdsPct.bad;
     const effectiveWarnPct = isInverted && !isProfileLowDirection
       ? 100 - warnPct
       : warnPct;
@@ -466,63 +330,38 @@ class StatusGridCard extends HTMLElement {
     };
   }
 
-  _getStateObject(entityId) {
-    if (!entityId || !this._hass) return undefined;
-    return this._hass.states[entityId];
-  }
-
-  _getNumericValue(entityId) {
-    const stateObj = this._getStateObject(entityId);
-    if (!stateObj) return null;
-    const num = Number(stateObj.state);
-    return Number.isFinite(num) ? num : null;
-  }
-
   _formatEntityStateNative(stateObj, unit) {
-    if (!stateObj || typeof this._hass?.formatEntityState !== "function") {
-      return null;
-    }
-
-    if (INVALID_STATE_VALUES.includes(stateObj.state)) {
-      return null;
-    }
+    const hass = this._hass;
+    if (!stateObj || INVALID_STATE_VALUES.includes(stateObj.state)) return null;
 
     const entityUnit = stateObj.attributes?.unit_of_measurement || "";
-    if ((unit || "") !== entityUnit) {
-      return null;
+    if (String(unit || "").trim() === entityUnit) {
+      return hass?.formatEntityState?.(stateObj) ?? null;
     }
 
-    return this._hass.formatEntityState(stateObj);
+    const parts = hass?.formatEntityStateToParts?.(stateObj);
+    if (!parts?.some((part) => part.type === "unit")) return null;
+    const value = parts.filter((part) => part.type === "value").map((part) => part.value).join("");
+    return `${value}${unit}`;
   }
 
-  _getSubValue(tile) {
-    const entityId = tile?.sub_entity;
-    if (!entityId) return "";
-    const stateObj = this._getStateObject(entityId);
-    if (!stateObj) return "";
-    const value = stateObj.state;
-    if (INVALID_STATE_VALUES.includes(value)) {
-      return "";
-    }
-
-    const unit = tile?.sub_unit || stateObj.attributes?.unit_of_measurement || "";
-    const nativeFormatted = this._formatEntityStateNative(stateObj, unit);
-    if (nativeFormatted !== null) {
-      return nativeFormatted;
-    }
-    return this._formatValueString(value, unit);
+  _getSubValue(tile, stateObj) {
+    const value = stateObj?.state;
+    if (INVALID_STATE_VALUES.includes(value)) return "";
+    const unit = tile.sub_unit || stateObj.attributes?.unit_of_measurement || "";
+    return this._formatEntityStateNative(stateObj, unit) ?? this._formatValueString(value, unit);
   }
 
   _getUnit(tile, stateObj) {
     if (tile.unit) return tile.unit;
-    const profile = this._getProfileConfig(tile);
+    const profile = TILE_PROFILES[tile.profile];
     if (profile.unit) return profile.unit;
     return stateObj?.attributes?.unit_of_measurement || "";
   }
 
   _getColor(tile, value) {
     if (!Number.isFinite(value)) return "var(--secondary-text-color)";
-    const colors = this._normalizeColors(this._config?.colors);
+    const colors = this._config.colors;
     const thresholds = this._getThresholds(tile);
 
     if (!thresholds) {
@@ -567,7 +406,7 @@ class StatusGridCard extends HTMLElement {
       return this._formatValue(numericValue, unit);
     }
 
-    const profile = this._getProfileConfig(tile);
+    const profile = TILE_PROFILES[tile.profile];
     if (profile?.accepts_text_state) {
       const rawValue = stateObj?.state;
       if (!INVALID_STATE_VALUES.includes(rawValue)) {
@@ -579,7 +418,7 @@ class StatusGridCard extends HTMLElement {
   }
 
   _formatValueString(value, unit) {
-    const numericValue = Number(value);
+    const numericValue = optionalNumber(value);
     if (Number.isFinite(numericValue)) {
       return `${this._formatNumber(numericValue)}${unit || ""}`;
     }
@@ -590,22 +429,6 @@ class StatusGridCard extends HTMLElement {
   _formatNumber(value) {
     if (!Number.isFinite(value)) return "--";
     return value.toFixed(2).replace(/\.?0+$/, "");
-  }
-
-  _escapeHtml(value) {
-    return String(value ?? "")
-      .replaceAll("&", "&amp;")
-      .replaceAll("<", "&lt;")
-      .replaceAll(">", "&gt;")
-      .replaceAll('"', "&quot;")
-      .replaceAll("'", "&#39;");
-  }
-
-  _renderVerticalLabel(label) {
-    const text = (String(label ?? "").replaceAll(" ", "").slice(0, 4) || "?");
-    return [...text]
-      .map((char) => `<span>${this._escapeHtml(char)}</span>`)
-      .join("");
   }
 
   _openMoreInfo(entityId) {
@@ -619,32 +442,14 @@ class StatusGridCard extends HTMLElement {
     );
   }
 
-  _getActionHandler() {
-    const host = document.body;
-    if (!host) return null;
-
-    let actionHandler = host.querySelector("action-handler");
-    if (!actionHandler) {
-      actionHandler = document.createElement("action-handler");
-      host.appendChild(actionHandler);
-    }
-
-    return actionHandler;
-  }
-
-  _bindActionHandler(element, options = {}) {
-    const actionHandler = this._getActionHandler();
-    if (!actionHandler?.bind) return;
-    actionHandler.bind(element, options);
-  }
-
   _ensureCardShell() {
-    if (this.querySelector(".status-grid-card")) return;
+    if (this._grid) return;
 
     this.innerHTML = `
       <div class="status-grid-card">
         <ha-card>
           <div class="wrap">
+            <div class="title" hidden></div>
             <div class="grid"></div>
           </div>
         </ha-card>
@@ -658,7 +463,8 @@ class StatusGridCard extends HTMLElement {
         }
 
         .status-grid-card ha-card {
-          overflow: hidden;
+          box-sizing: border-box;
+          overflow: auto;
           overflow-anchor: none;
           background: var(--ha-card-background, var(--card-background-color));
           border-radius: var(--ha-card-border-radius, 12px);
@@ -675,13 +481,17 @@ class StatusGridCard extends HTMLElement {
           padding: 8px;
           box-sizing: border-box;
           display: grid;
-          grid-template-rows: minmax(0, 1fr);
+          grid-template-rows: 1fr;
           gap: 6px;
           align-content: stretch;
         }
 
+        .status-grid-card [hidden] {
+          display: none;
+        }
+
         .status-grid-card .wrap.wrap--with-title {
-          grid-template-rows: auto minmax(0, 1fr);
+          grid-template-rows: auto 1fr;
         }
 
         .status-grid-card .title {
@@ -694,14 +504,12 @@ class StatusGridCard extends HTMLElement {
         .status-grid-card .grid {
           display: grid;
           grid-template-columns: repeat(var(--tile-columns), minmax(0, 1fr));
+          grid-auto-rows: minmax(min-content, 1fr);
           gap: 8px;
-          align-items: stretch;
-          min-height: 0;
-          align-content: start;
         }
 
         .status-grid-card .grid.grid--auto {
-          grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+          grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr));
         }
 
         .status-grid-card .tile {
@@ -713,7 +521,6 @@ class StatusGridCard extends HTMLElement {
           padding: 8px;
           border-radius: max(12px, calc(var(--ha-card-border-radius, 12px) * 0.8));
           overflow: hidden;
-          cursor: pointer;
           display: flex;
           flex-direction: column;
           justify-content: space-between;
@@ -734,12 +541,21 @@ class StatusGridCard extends HTMLElement {
           display: none;
         }
 
-        .status-grid-card .tile:focus-visible {
-          outline: 2px solid var(--primary-color);
-          outline-offset: 2px;
+        .status-grid-card .tile__primary {
+          position: absolute;
+          inset: 0;
+          border: 0;
+          border-radius: inherit;
+          background: none;
+          cursor: pointer;
         }
 
-        .status-grid-card .tile:active {
+        .status-grid-card .tile__primary:focus-visible {
+          outline: 2px solid var(--primary-color);
+          outline-offset: -3px;
+        }
+
+        .status-grid-card .tile:has(.tile__primary:active) {
           transform: scale(0.97);
         }
 
@@ -777,7 +593,7 @@ class StatusGridCard extends HTMLElement {
           flex-direction: column;
           justify-content: center;
           grid-row: 1 / span 2;
-          gap: 1px;
+          white-space: pre-line;
           min-width: 10px;
           color: var(--secondary-text-color);
           font-size: 9px;
@@ -812,6 +628,7 @@ class StatusGridCard extends HTMLElement {
         }
 
         .status-grid-card .tile__value {
+          color: var(--tile-color);
           font-size: clamp(22px, 2.2vw, 28px);
           font-weight: 700;
           line-height: 1;
@@ -819,7 +636,7 @@ class StatusGridCard extends HTMLElement {
         }
 
         .status-grid-card .tile__sub {
-          display: inline-block;
+          position: relative;
           font: inherit;
           font-size: 14px;
           line-height: 1;
@@ -880,216 +697,172 @@ class StatusGridCard extends HTMLElement {
         }
       </style>
     `;
-  }
-
-  _isTemplatedTitle(title) {
-    if (!title) return false;
-    return title.includes("{{") || title.includes("{%");
+    this._card = this.querySelector(".status-grid-card");
+    this._wrap = this.querySelector(".wrap");
+    this._title = this.querySelector(".title");
+    this._grid = this.querySelector(".grid");
+    this._grid.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-entity]");
+      if (button) this._openMoreInfo(button.dataset.entity);
+    });
   }
 
   _clearTitleTemplate() {
-    this._titleRequestId += 1;
+    const subscription = this._titleSubscription;
+    this._titleSubscription = undefined;
+    subscription?.unsubscribe?.();
+  }
 
-    if (this._titleUnsubscribe) {
-      this._titleUnsubscribe();
-      this._titleUnsubscribe = undefined;
+  _updateTitleTemplate() {
+    const title = this._config?.title ?? "";
+    const connection = this._hass?.connection;
+    const current = this._titleSubscription;
+    if (current?.title === title && current.connection === connection) return;
+    this._clearTitleTemplate();
+    this._updateTitle(title);
+    if (!this.isConnected || !connection?.subscribeMessage || !/\{[{%#]/.test(title)) return;
+
+    const subscription = { title, connection };
+    this._titleSubscription = subscription;
+    this._subscribeTitle(subscription);
+  }
+
+  async _subscribeTitle(subscription) {
+    const { title, connection } = subscription;
+    try {
+      const unsubscribe = await connection.subscribeMessage((message) => {
+        if (this._titleSubscription === subscription && message?.result !== undefined) {
+          this._updateTitle(message.result);
+        }
+      }, { type: "render_template", template: title });
+      const safelyUnsubscribe = () => Promise.resolve().then(unsubscribe).catch(() => {});
+      if (this._titleSubscription === subscription) {
+        subscription.unsubscribe = safelyUnsubscribe;
+      } else {
+        await safelyUnsubscribe();
+      }
+    } catch {
+      if (this._titleSubscription === subscription) this._updateTitle(title);
     }
   }
 
-  async _updateTitleTemplate() {
-    const title = this._config?.title ?? "";
+  _updateTitle(value) {
+    if (!this._title) return;
+    const title = String(value ?? "").trim();
+    setText(this._title, title);
+    this._title.hidden = !title;
+    this._wrap.classList.toggle("wrap--with-title", Boolean(title));
+  }
 
-    this._clearTitleTemplate();
+  _createTile() {
+    const element = document.createElement("div");
+    element.className = "tile";
+    element.innerHTML = `
+      <div class="tile__content">
+        <div class="tile__label-stack" aria-hidden="true"></div>
+        <div class="tile__value-row">
+          <ha-icon class="tile__icon" aria-hidden="true"></ha-icon>
+          <div class="tile__value-main">
+            <div class="tile__value"></div>
+            <button type="button" class="tile__primary"></button>
+            <button type="button" class="tile__sub"></button>
+          </div>
+        </div>
+        <div class="tile__bar-track" aria-hidden="true"><div class="tile__bar-fill"></div></div>
+      </div>
+    `;
+    this._grid.append(element);
+    return {
+      element,
+      label: element.querySelector(".tile__label-stack"),
+      icon: element.querySelector(".tile__icon"),
+      main: element.querySelector(".tile__primary"),
+      sub: element.querySelector(".tile__sub"),
+      value: element.querySelector(".tile__value"),
+      bar: element.querySelector(".tile__bar-track"),
+    };
+  }
 
-    if (!this._isTemplatedTitle(title) || !this._hass?.connection) {
-      this._renderedTitle = title;
-      this.render();
-      return;
-    }
+  _syncTiles(previousHass) {
+    const hass = this._hass;
+    const previousStates = previousHass?.states;
+    const formattingChanged = !previousHass
+      || previousHass.formatEntityState !== hass?.formatEntityState
+      || previousHass.formatEntityStateToParts !== hass?.formatEntityStateToParts
+      || previousHass.formatEntityName !== hass?.formatEntityName
+      || previousHass.localize !== hass?.localize
+      || previousHass.locale !== hass?.locale
+      || previousHass.config?.time_zone !== hass?.config?.time_zone;
 
-    const requestId = this._titleRequestId;
-
-    try {
-      const unsubscribe = await this._hass.connection.subscribeMessage(
-        (message) => {
-          if (requestId !== this._titleRequestId) return;
-          this._renderedTitle = message?.result ?? title;
-          this.render();
-        },
-        {
-          type: "render_template",
-          template: title,
-        },
-      );
-
-      if (requestId !== this._titleRequestId) {
-        unsubscribe?.();
-        return;
+    this._config.tiles.forEach((tile, index) => {
+      const view = this._tiles[index];
+      const state = hass?.states?.[tile.entity];
+      const subState = hass?.states?.[tile.sub_entity];
+      if (formattingChanged || state !== previousStates?.[tile.entity]
+        || hass?.entities?.[tile.entity] !== previousHass?.entities?.[tile.entity]) {
+        const value = optionalNumber(state?.state);
+        const displayValue = this._getDisplayValue(tile, state, value, this._getUnit(tile, state));
+        const color = this._getColor(tile, value);
+        const barWidth = this._getBarWidth(tile, value);
+        setText(view.value, displayValue);
+        const label = `${tile.name || tile.key}: ${displayValue}`;
+        if (view.main.getAttribute("aria-label") !== label) view.main.setAttribute("aria-label", label);
+        if (view.element.style.getPropertyValue("--tile-color") !== color) {
+          view.element.style.setProperty("--tile-color", color);
+        }
+        const width = `${barWidth > 0 ? Math.max(barWidth, 2) : 0}%`;
+        if (view.element.style.getPropertyValue("--bar-width") !== width) {
+          view.element.style.setProperty("--bar-width", width);
+        }
       }
-
-      this._titleUnsubscribe = unsubscribe;
-    } catch (error) {
-      this._renderedTitle = title;
-      this.render();
-    }
+      if (formattingChanged || subState !== previousStates?.[tile.sub_entity]
+        || hass?.entities?.[tile.sub_entity] !== previousHass?.entities?.[tile.sub_entity]) {
+        const subValue = this._getSubValue(tile, subState);
+        setText(view.sub, subValue);
+        if (view.sub.hidden !== !subValue) view.sub.hidden = !subValue;
+        if (subValue) {
+          const name = hass?.formatEntityName?.(subState) || subState.attributes?.friendly_name || tile.sub_entity;
+          const label = `${name}: ${subValue}`;
+          if (view.sub.getAttribute("aria-label") !== label) view.sub.setAttribute("aria-label", label);
+        }
+      }
+    });
   }
 
   render() {
-    if (!this._config) return;
-
-    const gridColumns = this._normalizeTileColumns(this._config.tile_columns);
-    const isAutoLayout = gridColumns === AUTO_TILE_COLUMNS;
-    const tileContrast = this._normalizeTileContrast(this._config.tile_contrast);
-    const stackOnSmallScreens = Boolean(this._config.stack_on_small_screens);
-    const hideBorders = Boolean(this._config.hide_borders);
-    const title = this._renderedTitle ?? this._config.title ?? "";
-    const titleSize = this._normalizeTitleSize(this._config.title_size);
-    const titleWeight = this._normalizeTitleWeight(this._config.title_weight);
-    const trimmedTitle = String(title).trim();
-    const tileBackgroundOpacity = tileContrast === "off"
-      ? 0
-      : tileContrast === "extra_high"
-        ? 0.21
-      : tileContrast === "high"
-        ? 0.105
-        : 0.07;
+    if (!this.isConnected || !this._config) return;
+    this._ensureCardShell();
+    const config = this._config;
+    const auto = config.tile_columns === AUTO_TILE_COLUMNS;
+    const tileOpacity = { off: 0, default: 0.07, high: 0.105, extra_high: 0.21 };
 
     this.style.display = "block";
     this.style.height = "100%";
-    this.style.minHeight = "0";
-    this._ensureCardShell();
+    this._card.classList.toggle("status-grid-card--hide-borders", config.hide_borders);
+    this._card.style.setProperty("--sgc-title-size", `${config.title_size}px`);
+    this._card.style.setProperty("--sgc-title-weight", config.title_weight);
+    this._card.style.setProperty("--sgc-tile-bg-opacity", String(tileOpacity[config.tile_contrast]));
+    this._grid.classList.toggle("grid--auto", auto);
+    this._grid.classList.toggle("grid--stack-small", config.stack_on_small_screens);
+    if (auto) this._grid.style.removeProperty("--tile-columns");
+    else this._grid.style.setProperty("--tile-columns", String(config.tile_columns));
 
-    const tilesHtml = this._config.tiles
-      .map((rawTile) => {
-        const tile = this._normalizeTile(rawTile);
-        const stateObj = this._getStateObject(tile.entity);
-        const value = this._getNumericValue(tile.entity);
-        const subValue = this._getSubValue(tile);
-        const unit = this._getUnit(tile, stateObj);
-        const color = this._getColor(tile, value);
-        const displayValue = this._getDisplayValue(tile, stateObj, value, unit);
-        const barWidth = this._getBarWidth(tile, value);
-        const visibleBarWidth = barWidth > 0 ? Math.max(barWidth, 2) : 0;
-        const barHtml = tile.hide_bar
-          ? ""
-          : `
-              <div class="tile__bar-track">
-                <div
-                  class="tile__bar-fill"
-                  style="width:${visibleBarWidth}%; --tile-color:${color};"
-                ></div>
-              </div>
-            `;
-
-        return `
-          <div
-            class="tile ${tile.hide_bar ? "tile--no-bar" : ""}"
-            data-entity="${this._escapeHtml(tile.entity || "")}"
-            role="button"
-            tabindex="0"
-          >
-            <div class="tile__content">
-              <div class="tile__label-stack">${this._renderVerticalLabel(tile.name || tile.key)}</div>
-              <div class="tile__value-row">
-                ${tile.icon ? `
-                  <ha-icon
-                    class="tile__icon"
-                    icon="${this._escapeHtml(tile.icon)}"
-                  ></ha-icon>
-                ` : ""}
-                <div class="tile__value-main">
-                  <div class="tile__value" style="color:${color}">
-                    ${this._escapeHtml(displayValue)}
-                  </div>
-                  ${subValue ? `
-                    <button
-                      type="button"
-                      class="tile__sub"
-                      data-sub-entity="${this._escapeHtml(tile.sub_entity || "")}"
-                    >
-                      ${this._escapeHtml(subValue)}
-                    </button>
-                  ` : ""}
-                </div>
-              </div>
-              ${barHtml}
-            </div>
-          </div>
-        `;
-      })
-      .join("");
-
-    const cardRoot = this.querySelector(".status-grid-card");
-    const wrap = this.querySelector(".wrap");
-    const grid = this.querySelector(".grid");
-    let titleEl = this.querySelector(".title");
-
-    cardRoot.classList.toggle("status-grid-card--hide-borders", hideBorders);
-    cardRoot.style.setProperty("--sgc-title-size", `${titleSize}px`);
-    cardRoot.style.setProperty("--sgc-title-weight", titleWeight);
-    cardRoot.style.setProperty("--sgc-tile-bg-opacity", String(tileBackgroundOpacity));
-
-    wrap.classList.toggle("wrap--with-title", Boolean(trimmedTitle));
-
-    if (trimmedTitle) {
-      if (!titleEl) {
-        titleEl = document.createElement("div");
-        titleEl.className = "title";
-        wrap.insertBefore(titleEl, grid);
-      }
-      titleEl.textContent = trimmedTitle;
-    } else if (titleEl) {
-      titleEl.remove();
-    }
-
-    grid.className = `grid ${isAutoLayout ? "grid--auto" : ""} ${stackOnSmallScreens ? "grid--stack-small" : ""}`.trim();
-    if (isAutoLayout) {
-      grid.style.removeProperty("--tile-columns");
-    } else {
-      grid.style.setProperty("--tile-columns", String(gridColumns));
-    }
-    grid.innerHTML = tilesHtml;
-
-    this.querySelectorAll(".tile").forEach((tileEl) => {
-      this._bindActionHandler(tileEl, {
-        hasHold: false,
-        hasDoubleClick: false,
-      });
-
-      tileEl.addEventListener("action", (event) => {
-        if (event?.detail?.action !== "tap") return;
-        this._openMoreInfo(tileEl.dataset.entity);
-      });
-
-      tileEl.addEventListener("keydown", (event) => {
-        if (event.key !== "Enter" && event.key !== " ") return;
-        event.preventDefault();
-        this._openMoreInfo(tileEl.dataset.entity);
-      });
+    while (this._tiles.length > config.tiles.length) this._tiles.pop().element.remove();
+    config.tiles.forEach((tile, index) => {
+      const view = this._tiles[index] ?? (this._tiles[index] = this._createTile());
+      const label = String(tile.name || tile.key || "").replaceAll(" ", "");
+      const shortLabel = [...label].slice(0, 4).join("\n") || "?";
+      setText(view.label, shortLabel);
+      view.icon.hidden = !tile.icon;
+      if (tile.icon && view.icon.getAttribute("icon") !== tile.icon) view.icon.setAttribute("icon", tile.icon);
+      view.main.dataset.entity = tile.entity || "";
+      view.main.hidden = !tile.entity;
+      view.sub.dataset.entity = tile.sub_entity || "";
+      const hideBar = tile.hide_bar || !TILE_PROFILES[tile.profile].supports_bar;
+      view.element.classList.toggle("tile--no-bar", hideBar);
+      view.bar.hidden = hideBar;
     });
-
-    this.querySelectorAll(".tile__sub").forEach((subEl) => {
-      this._bindActionHandler(subEl, {
-        hasHold: false,
-        hasDoubleClick: false,
-      });
-
-      subEl.addEventListener("action", (event) => {
-        if (event?.detail?.action !== "tap") return;
-        event.stopPropagation();
-        this._openMoreInfo(subEl.dataset.subEntity);
-      });
-
-      subEl.addEventListener("keydown", (event) => {
-        if (event.key !== "Enter" && event.key !== " ") return;
-        event.preventDefault();
-        event.stopPropagation();
-        this._openMoreInfo(subEl.dataset.subEntity);
-      });
-    });
-
-    this._ensureResizeObserver();
-    this._scheduleDynamicLayout();
+    this._syncTiles();
   }
 }
 
@@ -1102,10 +875,11 @@ class StatusGridCardEditor extends HTMLElement {
 
   setConfig(config) {
     const tileCount = this._normalizeTileCount(config?.tile_count ?? config?.tiles?.length);
+    const savedTileCount = Math.min(config?.tiles?.length || 0, Math.max(...VALID_TILE_COUNTS));
     this._config = {
       ...(config || {}),
       type: "custom:status-grid-card",
-      title: config?.title ?? "",
+      title: String(config?.title ?? ""),
       title_size: this._normalizeTitleSize(config?.title_size),
       title_weight: this._normalizeTitleWeight(config?.title_weight),
       tile_count: tileCount,
@@ -1117,11 +891,10 @@ class StatusGridCardEditor extends HTMLElement {
         ...DEFAULT_STATUS_COLORS,
         ...(config?.colors || {}),
       },
-      tiles: this._buildTiles(config?.tiles, tileCount),
+      tiles: buildTiles(config?.tiles, Math.max(tileCount, savedTileCount)),
     };
 
     this._renderIfNeeded();
-    this._syncTileVisibility();
     this._syncValues();
   }
 
@@ -1169,9 +942,10 @@ class StatusGridCardEditor extends HTMLElement {
     const nextTile = { ...tiles[index], [field]: value };
 
     if (field === "profile") {
-      const previousProfile = TILE_PROFILES[this._normalizeProfile(tiles[index]?.profile)] || TILE_PROFILES[DEFAULT_PROFILE];
-      const nextProfile = TILE_PROFILES[this._normalizeProfile(value)] || TILE_PROFILES[DEFAULT_PROFILE];
-      const thresholdDefaults = getProfileThresholdDefaults(this._normalizeProfile(value));
+      const previousProfile = TILE_PROFILES[tiles[index].profile];
+      const nextProfileName = normalizeProfile(value);
+      const nextProfile = TILE_PROFILES[nextProfileName];
+      const thresholdDefaults = getProfileThresholdDefaults(nextProfileName);
 
       if (!tiles[index]?.name || tiles[index].name === previousProfile.name) {
         nextTile.name = nextProfile.name || "";
@@ -1185,11 +959,11 @@ class StatusGridCardEditor extends HTMLElement {
         nextTile.unit = nextProfile.unit ?? "";
       }
 
-      if ((tiles[index]?.bar_min ?? "") === (previousProfile.bar_min ?? "")) {
+      if (optionalNumber(tiles[index].bar_min) === previousProfile.bar_min) {
         nextTile.bar_min = nextProfile.bar_min ?? "";
       }
 
-      if ((tiles[index]?.bar_max ?? "") === (previousProfile.bar_max ?? "")) {
+      if (optionalNumber(tiles[index].bar_max) === (previousProfile.bar_max ?? undefined)) {
         nextTile.bar_max = nextProfile.bar_max ?? "";
       }
 
@@ -1201,7 +975,7 @@ class StatusGridCardEditor extends HTMLElement {
       nextTile.bad_threshold = thresholdDefaults.bad_threshold;
     }
 
-    tiles[index] = this._normalizeTile(nextTile, getDefaultTile(index));
+    tiles[index] = normalizeTile(nextTile, index);
     this._config = { ...this._config, tiles };
     this._emitConfig();
     this._syncValues();
@@ -1209,10 +983,9 @@ class StatusGridCardEditor extends HTMLElement {
 
   _updateTileCount(value) {
     const tileCount = this._normalizeTileCount(value);
-    const tiles = this._buildTiles(this._config.tiles, tileCount);
+    const tiles = buildTiles(this._config.tiles, Math.max(tileCount, this._config.tiles.length));
     this._config = { ...this._config, tile_count: tileCount, tiles };
     this._emitConfig();
-    this._syncTileVisibility();
     this._syncValues();
   }
 
@@ -1249,8 +1022,8 @@ class StatusGridCardEditor extends HTMLElement {
   }
 
   _getTileSummary(index) {
-    const tile = this._normalizeTile(this._config?.tiles?.[index], getDefaultTile(index));
-    const profile = this._getProfileConfig(tile);
+    const tile = this._config.tiles[index];
+    const profile = TILE_PROFILES[tile.profile];
     const title = tile.name || profile.name || `Tile ${index + 1}`;
     const metaParts = [profile.name || tile.profile || "Custom"];
 
@@ -1536,21 +1309,12 @@ class StatusGridCardEditor extends HTMLElement {
       field.selector = { text: {} };
       field.label = "Sub unit override";
     });
-    this.querySelectorAll('ha-selector[data-selector-type="bar_min"]').forEach((field) => {
-      field.selector = { text: {} };
-      field.label = "Bar min";
-    });
-    this.querySelectorAll('ha-selector[data-selector-type="bar_max"]').forEach((field) => {
-      field.selector = { text: {} };
-      field.label = "Bar max";
-    });
-    this.querySelectorAll('ha-selector[data-selector-type="warn_threshold"]').forEach((field) => {
-      field.selector = { text: {} };
-      field.label = "Warning threshold";
-    });
-    this.querySelectorAll('ha-selector[data-selector-type="bad_threshold"]').forEach((field) => {
-      field.selector = { text: {} };
-      field.label = "Critical threshold";
+    Object.entries(TILE_NUMBER_FIELDS).forEach(([key, label]) => {
+      this.querySelectorAll(`ha-selector[data-selector-type="${key}"]`).forEach((field) => {
+        field.selector = { number: { mode: "box", step: "any" } };
+        field.label = label;
+        field.required = false;
+      });
     });
 
     this._elements.tileCount.selector = {
@@ -1679,67 +1443,10 @@ class StatusGridCardEditor extends HTMLElement {
     return DEFAULT_TILE_CONTRAST;
   }
 
-  _normalizeProfile(value) {
-    const profile = String(value || "").trim().toLowerCase();
-    return TILE_PROFILES[profile] ? profile : DEFAULT_PROFILE;
-  }
-
-  _getLegacyProfile(tile) {
-    switch (tile?.key) {
-      case "cpu":
-        return "cpu";
-      case "ram":
-        return "memory";
-      case "disk":
-        return "disk";
-      case "temp":
-        return "temperature";
-      default:
-        return DEFAULT_PROFILE;
-    }
-  }
-
-  _normalizeTile(tile, fallbackTile = {}) {
-    const explicitTile = tile || {};
-    const mergedTile = {
-      ...fallbackTile,
-      ...explicitTile,
-    };
-    const profile = this._normalizeProfile(mergedTile.profile || this._getLegacyProfile(mergedTile));
-    const defaults = TILE_PROFILES[profile] || TILE_PROFILES[DEFAULT_PROFILE];
-    const thresholdDefaults = getProfileThresholdDefaults(profile);
-
-    return {
-      ...mergedTile,
-      profile,
-      name: Object.hasOwn(explicitTile, "name") ? (explicitTile.name ?? "") : (defaults.name || ""),
-      icon: Object.hasOwn(explicitTile, "icon") ? (explicitTile.icon ?? "") : (defaults.icon || ""),
-      unit: Object.hasOwn(explicitTile, "unit") ? explicitTile.unit : (defaults.unit ?? ""),
-      bar_min: Object.hasOwn(explicitTile, "bar_min") ? explicitTile.bar_min : (defaults.bar_min ?? ""),
-      bar_max: Object.hasOwn(explicitTile, "bar_max") ? explicitTile.bar_max : (defaults.bar_max ?? ""),
-      warn_threshold: Object.hasOwn(explicitTile, "warn_threshold") ? explicitTile.warn_threshold : thresholdDefaults.warn_threshold,
-      bad_threshold: Object.hasOwn(explicitTile, "bad_threshold") ? explicitTile.bad_threshold : thresholdDefaults.bad_threshold,
-      invert_thresholds: Boolean(mergedTile.invert_thresholds),
-      hide_bar: Boolean(mergedTile.hide_bar),
-    };
-  }
-
-  _buildTiles(tiles, tileCount) {
-    return Array.from({ length: tileCount }, (_, index) => this._normalizeTile({
-      ...getDefaultTile(index),
-      ...(tiles?.[index] || {}),
-    }, getDefaultTile(index)));
-  }
-
-  _getProfileConfig(tile) {
-    const profile = this._normalizeProfile(tile?.profile || this._getLegacyProfile(tile));
-    return TILE_PROFILES[profile] || TILE_PROFILES[DEFAULT_PROFILE];
-  }
-
   _isFieldVisibleForTile(tile, fieldName) {
     const visibilityRule = EDITOR_FIELD_VISIBILITY[fieldName];
     if (!visibilityRule) return true;
-    return visibilityRule(this._getProfileConfig(tile), tile) !== false;
+    return visibilityRule(TILE_PROFILES[tile.profile], tile) !== false;
   }
 
   _configureSelectors() {
@@ -1846,9 +1553,9 @@ class StatusGridCardEditor extends HTMLElement {
 
     if (
       this._elements.titleSize
-      && this._elements.titleSize.value !== String(this._normalizeTitleSize(this._config.title_size))
+      && this._elements.titleSize.value !== this._config.title_size
     ) {
-      this._elements.titleSize.value = String(this._normalizeTitleSize(this._config.title_size));
+      this._elements.titleSize.value = this._config.title_size;
     }
 
     if (
@@ -1916,7 +1623,9 @@ class StatusGridCardEditor extends HTMLElement {
       const index = Number(field.dataset.index);
       const key = field.dataset.field;
       const tile = this._config.tiles[index] || {};
-      const nextValue = Object.hasOwn(tile, key) ? tile[key] : "";
+      const nextValue = Object.hasOwn(TILE_NUMBER_FIELDS, key)
+        ? optionalNumber(tile[key])
+        : tile[key] ?? "";
 
       if (field.value !== nextValue) {
         field.value = nextValue;

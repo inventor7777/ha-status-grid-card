@@ -67,9 +67,9 @@ tiles:
 
 ## Notes
 
-- In Sections view, the card now uses automatic height by not defining fixed row sizing.
+- In Sections view, the card uses automatic height so it can fit all configured tiles.
 - The outer card surface follows the active HA theme via `ha-card` variables like background, border radius, border, shadow, and text color.
-- `tile_count` supports `2`, `4`, `6`, or `8` tiles.
+- `tile_count` supports `2`, `4`, `6`, or `8` visible tiles. Reducing the count in the visual editor keeps the settings for hidden tiles.
 - `title_size` controls the title font size in pixels.
 - `title_weight` controls the title font weight. Valid values are `300` through `900`.
 - `tile_columns` controls the internal widget layout:
@@ -84,13 +84,13 @@ tiles:
   - `extra_high` = strongest tile tint
 - `stack_on_small_screens` forces a single-column layout at `480px` wide and below, regardless of the selected widget layout.
 - `hide_borders` removes the visible tile outlines, which can help in transparent themes.
-- In Home Assistant Sections view, the card now uses a native default footprint and fills whatever height you set with HA's own resize control.
+- Existing fixed-height Sections cards scroll if the assigned height is too short to show every tile.
 - Each tile can choose a `profile` such as `cpu`, `memory`, `disk`, `temperature`, `power`, `network`, `fan`, `time`, `voltage`, `battery`, `humidity`, `energy`, `dbm`, or `custom`.
 - Each tile can optionally define an `icon` using any MDI icon, and the visual editor now uses HA's native icon selector.
 - `unit` overrides the main entity unit, and `sub_unit` does the same for the sub-info entity.
 - `bar_min` and `bar_max` set the bar scale for the tile.
 - `invert_thresholds` flips threshold logic so lower values become warning/critical, similar to battery behavior.
-- `warn_threshold` and `bad_threshold` let you customize warning and critical thresholds per tile.
+- `warn_threshold` and `bad_threshold` let you customize warning and critical thresholds per tile. Leave a threshold or bar bound blank to use the profile default.
 - `hide_bar` removes the bar completely for a tile.
 - `colors.good`, `colors.warn`, and `colors.bad` set the shared normal, medium, and critical colors for all tiles.
 - Tapping a tile opens more-info for that entity.
